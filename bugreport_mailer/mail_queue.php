@@ -54,7 +54,13 @@ function loadMailerConfig(string $configPath): array
             'batch_size' => 10,
             'retry_schedule_seconds' => [600, 1800, 7200, 21600],
             'lock_file' => __DIR__ . '/runtime/send_queued_reports.lock',
+            'heartbeat_file' => __DIR__ . '/runtime/worker_heartbeat.json',
             'sleep_between_messages_ms' => 0,
+        ],
+        'status' => [
+            // SHA-256 hash of the token that status.php requires. Empty disables the endpoint.
+            'token_sha256' => '',
+            'max_listed_dead_reports' => 10,
         ],
         'maintenance' => [
             'lock_file' => __DIR__ . '/runtime/maintenance.lock',
@@ -110,6 +116,14 @@ function loadMailerConfig(string $configPath): array
             throw new RuntimeException("Missing or invalid config value: monitoring.{$key}");
         }
     }
+    if (!isset($config['worker']['heartbeat_file']) || !is_string($config['worker']['heartbeat_file']) || trim($config['worker']['heartbeat_file']) === '') {
+        throw new RuntimeException('Missing or invalid config value: worker.heartbeat_file');
+    }
+    if (!is_string($config['status']['token_sha256'] ?? null)
+        || ($config['status']['token_sha256'] !== '' && preg_match('/^[0-9a-f]{64}$/', $config['status']['token_sha256']) !== 1)) {
+        throw new RuntimeException('Invalid config value: status.token_sha256 must be empty or a lowercase SHA-256 hex digest');
+    }
+    validateNestedIntConfig($config, ['status', 'max_listed_dead_reports']);
     validateStringListConfig($config['request_limits']['allowed_attachment_extensions'], 'request_limits.allowed_attachment_extensions');
     if (!isset($config['worker']['retry_schedule_seconds']) || !is_array($config['worker']['retry_schedule_seconds']) || $config['worker']['retry_schedule_seconds'] === []) {
         throw new RuntimeException('worker.retry_schedule_seconds must be a non-empty array');
@@ -1809,4 +1823,152 @@ function cleanupRetiredReports(PDO $pdo, string $status, int $retentionDays, ?st
         $reportDelete->execute([':id' => $reportId]);
         writeMailerLog($logFile, 'Pruned retired report ' . $reportId . ' with status ' . $status);
     }
+}
+
+/**
+ * Records the outcome of one queue worker run for status.php.
+ * Monitoring treats a missing or old heartbeat as a stalled worker, which also
+ * covers a cron entry whose PHP binary exits before the worker starts.
+ */
+function writeWorkerHeartbeat(string $heartbeatFile, bool $succeeded, int $processed, ?string $errorMessage, ?int $finishedAt = null): void
+{
+    ensureDirectoryExists(dirname($heartbeatFile));
+
+    $payload = json_encode(
+        [
+            'finished_at' => gmdate('Y-m-d H:i:s', $finishedAt ?? time()),
+            'succeeded' => $succeeded,
+            'processed' => $processed,
+            'error' => $errorMessage === null ? null : sanitizeSecurityEventValue($errorMessage, 300),
+        ],
+        JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES
+    );
+
+    // Write to a temporary file and rename it, so status.php never reads a partial file.
+    $temporaryFile = $heartbeatFile . '.' . getmypid() . '.tmp';
+    if (@file_put_contents($temporaryFile, $payload) === false || !@rename($temporaryFile, $heartbeatFile)) {
+        @unlink($temporaryFile);
+        throw new RuntimeException('Cannot write worker heartbeat: ' . $heartbeatFile);
+    }
+}
+
+/**
+ * @return array{finished_at:string,succeeded:bool,processed:int,error:?string}|null
+ */
+function readWorkerHeartbeat(string $heartbeatFile): ?array
+{
+    if (!is_file($heartbeatFile)) {
+        return null;
+    }
+
+    $content = @file_get_contents($heartbeatFile);
+    if ($content === false) {
+        throw new RuntimeException('Cannot read worker heartbeat: ' . $heartbeatFile);
+    }
+
+    $heartbeat = json_decode($content, true);
+    if (!is_array($heartbeat)
+        || !is_string($heartbeat['finished_at'] ?? null)
+        || !is_bool($heartbeat['succeeded'] ?? null)
+        || !is_int($heartbeat['processed'] ?? null)
+        || !(is_string($heartbeat['error'] ?? null) || ($heartbeat['error'] ?? null) === null)) {
+        throw new RuntimeException('Invalid worker heartbeat: ' . $heartbeatFile);
+    }
+
+    return $heartbeat;
+}
+
+/**
+ * Converts a stored UTC timestamp ("Y-m-d H:i:s") to ISO 8601 and its age in seconds.
+ *
+ * @return array{0:?string,1:?int}
+ */
+function describeUtcTimestamp(?string $utcTimestamp, int $now): array
+{
+    if ($utcTimestamp === null || $utcTimestamp === '') {
+        return [null, null];
+    }
+
+    $time = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $utcTimestamp, new DateTimeZone('UTC'));
+    if ($time === false) {
+        throw new RuntimeException('Invalid stored UTC timestamp: ' . $utcTimestamp);
+    }
+
+    return [$time->format('Y-m-d\TH:i:s\Z'), max(0, $now - $time->getTimestamp())];
+}
+
+/**
+ * Builds the queue health summary that status.php returns. It holds counts,
+ * timestamps and error texts only, never report contents or recipients.
+ *
+ * @param array<string, mixed> $config
+ * @return array<string, mixed>
+ */
+function buildQueueStatus(PDO $pdo, array $config, int $now): array
+{
+    $heartbeat = readWorkerHeartbeat((string) $config['worker']['heartbeat_file']);
+    [$lastRunAt, $lastRunAge] = describeUtcTimestamp($heartbeat['finished_at'] ?? null, $now);
+
+    $oldestQueued = $pdo->query("SELECT MIN(received_at) FROM reports WHERE status = 'queued'")->fetchColumn();
+    [$oldestQueuedAt, $oldestQueuedAge] = describeUtcTimestamp(is_string($oldestQueued) ? $oldestQueued : null, $now);
+
+    $lastSent = $pdo->query("SELECT MAX(sent_at) FROM reports WHERE status = 'sent'")->fetchColumn();
+    [$lastSentAt] = describeUtcTimestamp(is_string($lastSent) ? $lastSent : null, $now);
+
+    $retrying = (int) $pdo->query("SELECT COUNT(*) FROM reports WHERE status = 'queued' AND attempt_count > 0")->fetchColumn();
+    $lastSendError = $pdo->query(
+        "SELECT last_error FROM reports
+         WHERE status IN ('queued', 'dead') AND last_error IS NOT NULL AND last_error <> ''
+         ORDER BY id DESC LIMIT 1"
+    )->fetchColumn();
+
+    $deadIdsStatement = $pdo->prepare("SELECT id FROM reports WHERE status = 'dead' ORDER BY id DESC LIMIT :limit");
+    $deadIdsStatement->bindValue(':limit', (int) $config['status']['max_listed_dead_reports'], PDO::PARAM_INT);
+    $deadIdsStatement->execute();
+    $deadIds = array_map('intval', $deadIdsStatement->fetchAll(PDO::FETCH_COLUMN));
+
+    return [
+        'schema' => 1,
+        'generated_at' => gmdate('Y-m-d\TH:i:s\Z', $now),
+        'worker' => [
+            'last_run_at' => $lastRunAt,
+            'last_run_age_seconds' => $lastRunAge,
+            'last_run_succeeded' => $heartbeat['succeeded'] ?? null,
+            'last_run_processed' => $heartbeat['processed'] ?? null,
+            'last_run_error' => $heartbeat['error'] ?? null,
+        ],
+        'queue' => [
+            'queued' => countReportsByStatus($pdo, 'queued'),
+            'retrying' => $retrying,
+            'sending' => countReportsByStatus($pdo, 'sending'),
+            'oldest_queued_at' => $oldestQueuedAt,
+            'oldest_queued_age_seconds' => $oldestQueuedAge,
+            'dead' => countReportsByStatus($pdo, 'dead'),
+            'dead_report_ids' => $deadIds,
+            'last_sent_at' => $lastSentAt,
+            'last_send_error' => is_string($lastSendError) ? sanitizeSecurityEventValue($lastSendError, 300) : null,
+        ],
+    ];
+}
+
+/**
+ * Checks the X-Status-Token header against status.token_sha256.
+ *
+ * @param array<string, mixed> $config
+ * @param array<string, mixed> $server
+ * @return int HTTP status: 200 when allowed, 404 when the endpoint is disabled, 401 for a missing or wrong token
+ */
+function checkStatusToken(array $config, array $server): int
+{
+    $expectedHash = (string) $config['status']['token_sha256'];
+    if ($expectedHash === '') {
+        return 404;
+    }
+
+    $token = $server['HTTP_X_STATUS_TOKEN'] ?? null;
+    if (!is_string($token) || $token === '' || !hash_equals($expectedHash, hash('sha256', $token))) {
+        return 401;
+    }
+
+    return 200;
 }

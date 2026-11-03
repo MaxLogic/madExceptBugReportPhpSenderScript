@@ -37,6 +37,7 @@ bugreport_mailer/
   mail_queue.php              queue, validation, storage, and mail logic
   send_queued_reports.php     CLI worker that sends queued reports
   maintenance.php             CLI maintenance task
+  status.php                  token-protected queue health endpoint for monitoring
   config.example.php          sanitized runtime config template
   .user.ini.example           optional PHP runtime config template
   tests/test.sh               curl-based smoke test
@@ -179,6 +180,10 @@ php /path/to/bugreport_mailer/send_queued_reports.php
 
 It claims queued reports, sends them through Symfony Mailer, marks successful reports as `sent`, and reschedules failures using the configured retry schedule. A lock file prevents concurrent worker runs.
 
+Both scripts refuse to run unless PHP runs as the command-line SAPI (`PHP_SAPI === 'cli'`). On shared hosting, `/usr/bin/php` can be a CGI/FastCGI binary; a cron entry using it then exits with "Forbidden" and sends nothing. Use the host's CLI binary, check with `php -r 'echo PHP_SAPI;'`.
+
+After each run the worker writes its finish time and result to `worker.heartbeat_file`.
+
 Run maintenance periodically:
 
 ```bash
@@ -187,11 +192,29 @@ php /path/to/bugreport_mailer/maintenance.php
 
 Maintenance resets stale `sending` reports, removes expired sent/dead reports and their attachments, prunes rotated logs, sends security digests, and removes expired diagnostic attachments.
 
-Run the local security-event regression test with:
+## Queue Health Endpoint
+
+`status.php` lets a monitoring system check that the queue is processed. It is disabled until `status.token_sha256` holds `hash('sha256', $plainToken)`. Send the plain token in the `X-Status-Token` header:
+
+```bash
+curl -H "X-Status-Token: $BUGREPORT_STATUS_TOKEN" https://example.com/bugreport_mailer/status.php
+```
+
+The JSON response holds counts, UTC timestamps and error texts only, never report contents, customers or recipients:
+
+- `worker`: `last_run_at`, `last_run_age_seconds`, `last_run_succeeded`, `last_run_processed`, `last_run_error`. All are `null` before the first heartbeat.
+- `queue`: `queued`, `retrying`, `sending`, `oldest_queued_at`, `oldest_queued_age_seconds`, `dead`, `dead_report_ids`, `last_sent_at`, `last_send_error`.
+
+The endpoint reports facts; the monitoring side decides thresholds. A worker that never starts leaves the heartbeat to age, so alert on `last_run_age_seconds` as well as on the queue age. Wrong tokens are recorded as `invalid_status_token` security events.
+
+## Tests
+
+Run the local regression tests with PHP and `pdo_sqlite`:
 
 ```bash
 cd bugreport_mailer
 php tests/security_events_test.php
+php tests/queue_status_test.php
 ```
 
 ## Smoke Test

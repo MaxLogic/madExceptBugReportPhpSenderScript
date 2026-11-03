@@ -45,7 +45,17 @@ return [
         'batch_size' => 10,
         'retry_schedule_seconds' => [600, 1800, 7200, 21600],
         'lock_file' => __DIR__ . '/runtime/send_queued_reports.lock',
+        // Each worker run records its finish time and result here for status.php.
+        'heartbeat_file' => __DIR__ . '/runtime/worker_heartbeat.json',
         'sleep_between_messages_ms' => 0,
+    ],
+
+    // Queue health endpoint status.php for monitoring.
+    // Clients send the plain token in the X-Status-Token header.
+    // Set token_sha256 to hash('sha256', $plainToken); empty disables the endpoint.
+    'status' => [
+        'token_sha256' => '',
+        'max_listed_dead_reports' => 10,
     ],
 
     'maintenance' => [
